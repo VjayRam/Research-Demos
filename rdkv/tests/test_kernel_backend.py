@@ -8,9 +8,10 @@ import math
 import pytest
 import torch
 
-from rdkv.pipeline import AllocationResult
-from rdkv.trizone import pack_trizone
+from rdkv.bitpack import unpack_bits_2d
 from rdkv.decode import packed_decode
+from rdkv.pipeline import AllocationResult
+from rdkv.trizone import _pack_segment, pack_trizone
 
 CUDA_AND_TRITON_AVAILABLE = torch.cuda.is_available()
 if CUDA_AND_TRITON_AVAILABLE:
@@ -24,18 +25,38 @@ requires_kernel_backend = pytest.mark.skipif(
 )
 
 
-def _random_packed_cache(T, d, device):
+def _random_packed_cache(T, d, device, b_k_pattern=(8, 4, 16, 2)):
     torch.manual_seed(0)
     k = torch.randn(T, d, device=device)
     v = torch.randn(T, d, device=device)
     b_v = torch.tensor([16, 8, 4, 2, 0] * (T // 5 + 1))[:T].to(device)
-    b_k = torch.tensor([8, 4, 16, 2] * (d // 4 + 1))[:d].to(device)
+    b_k = torch.tensor(list(b_k_pattern) * (d // len(b_k_pattern) + 1))[:d].to(device)
     kept = torch.nonzero(b_v > 0, as_tuple=True)[0]
     allocation = AllocationResult(
-        b_v=b_v, b_k=b_k, kept_tokens=kept,
-        w_t=torch.ones_like(b_v, dtype=torch.float32), w_c=torch.ones_like(b_k, dtype=torch.float32),
+        b_v=b_v,
+        b_k=b_k,
+        kept_tokens=kept,
+        w_t=torch.ones_like(b_v, dtype=torch.float32),
+        w_c=torch.ones_like(b_k, dtype=torch.float32),
     )
     return pack_trizone(k, v, allocation)
+
+
+@requires_kernel_backend
+@pytest.mark.parametrize("bits", [2, 4, 8])
+@pytest.mark.parametrize("n_rows", [1, 5, 13, 129, 260])
+@pytest.mark.parametrize("n_cols", [1, 7, 16, 64])
+def test_triton_in_kernel_unpack_matches_bitpack_reference(bits, n_rows, n_cols):
+    from rdkv.kernel.fused_decode import _triton_unpack_segment
+
+    torch.manual_seed(bits * 1000 + n_rows * 10 + n_cols)
+    x = torch.randn(n_rows, n_cols, device="cuda")
+    seg = _pack_segment(x, bits)
+
+    expected = unpack_bits_2d(seg.packed, bits, seg.n_rows)
+    actual = _triton_unpack_segment(seg)
+    assert actual.dtype == torch.int64
+    assert torch.equal(actual, expected)
 
 
 @requires_kernel_backend
@@ -54,37 +75,35 @@ def test_fused_kernel_matches_native_output():
 
 
 @requires_kernel_backend
+def test_fused_kernel_parity_with_0bit_and_16bit_k_channels():
+    # Exercises 0-bit (evicted) K channels, single-column and multi-column
+    # {2, 4, 8}-bit K segments, zone_k16, and non-multiple-of-4 n_kept.
+    d = 17
+    packed = _random_packed_cache(T=47, d=d, device="cuda", b_k_pattern=(0, 2, 4, 8, 16))
+    q_tau = torch.randn(d, device="cuda")
+    k_new = torch.randn(3, d, device="cuda")
+    v_new = torch.randn(3, d, device="cuda")
+    sqrt_d = math.sqrt(d)
+
+    native_out = packed_decode(packed, q_tau, k_new, v_new, sqrt_d, backend="native")
+    kernel_out = packed_decode(packed, q_tau, k_new, v_new, sqrt_d, backend="kernel")
+
+    assert torch.allclose(native_out, kernel_out, atol=1e-3)
+
+
+@requires_kernel_backend
 def test_fused_kernel_does_not_materialize_dequantized_k_tile():
-    # Structural check (spec Sec 8's core requirement): the fused path must
-    # not allocate a full (n_kept, d) FP16 (or larger) tensor for Zone A's
-    # dequantized K. We check this indirectly via peak memory.
-    #
-    # Scope note (found empirically on real CUDA hardware): the full
-    # packed_decode(..., backend="kernel") call also does real, unavoidable
-    # memory work on the Zone A(V) side -- concatenating V's per-bit-width
-    # sub-segments (rdkv.trizone.pack_trizone's zone_a_v) and the final
-    # zone-A/zone-B/zone-C value concatenation for the weighted sum. That V
-    # data is stored at full precision, grouped by bit-width but NOT
-    # quantized/byte-packed (a disclosed gap -- see trizone.py's zone_a_v
-    # field comment and rdkv/README.md's Phase 2 section), so those
-    # concatenations are real (n_non16bit, d) and (n_kept, d) fp32 copies
-    # -- roughly 700KB+ for this test's T=2000, d=64 case, dwarfing the
-    # ~200KB FP16-tile budget below. That cost is inherent to the current
-    # (disclosed, out-of-scope-for-this-fix) V storage design, not a
-    # dequantized-K-tile materialization, so measuring it here would make
-    # this test conflate two unrelated things. We instead measure peak
-    # memory around _fused_zone_a_scores specifically -- the exact function
-    # this module's docstring says fuses K dequantization into the score
-    # computation so no (n_kept, d) dequantized K tile is ever allocated --
-    # which is precisely what Sec 8's requirement and this test are about.
+    # Structural check (spec Sec 8's core requirement): _fused_zone_a_scores
+    # must not allocate a full (n_kept, d) FP16 (or larger) tensor for Zone A's
+    # dequantized K. We check this via peak CUDA memory around _fused_zone_a_scores.
     from rdkv.kernel.fused_decode import _fused_zone_a_scores
 
     d = 64
     packed = _random_packed_cache(T=2000, d=d, device="cuda")  # large n_kept
     q_tau = torch.randn(d, device="cuda")
 
-    # Warm up (first call triggers Triton JIT compilation, which itself
-    # allocates unrelated one-time compiler/workspace memory).
+    # Warm up (first call triggers Triton JIT compilation, which allocates
+    # one-time compiler/workspace memory).
     _fused_zone_a_scores(q_tau, packed)
     torch.cuda.synchronize()
 
@@ -94,24 +113,13 @@ def test_fused_kernel_does_not_materialize_dequantized_k_tile():
     torch.cuda.synchronize()
     peak_delta = torch.cuda.max_memory_allocated() - mem_before
 
-    n_kept = packed.zone_a_k.shape[0]
+    n_kept = packed.kept_token_idx.shape[0]
     dequantized_fp16_tile_bytes = n_kept * d * 2  # what a materialized tile WOULD cost
-    # The fused path's extra allocation should be well under what a fully
-    # materialized dequantized K tile would cost -- generous 50% margin to
-    # absorb kernel workspace/output buffers.
     assert peak_delta < dequantized_fp16_tile_bytes * 0.5
 
 
 @requires_kernel_backend
 def test_fused_kernel_end_to_end_decode_still_runs_with_large_kept_set():
-    # Companion to the structural K-tile check above: confirms the full
-    # packed_decode(..., backend="kernel") path (K-fused scores + the
-    # Zone A(V)/Zone B/Zone C concatenation and softmax) still runs
-    # correctly end to end at the same large-n_kept scale, without
-    # asserting on total memory (see the scope note above for why the
-    # V-side concatenation's real, disclosed-gap memory cost makes a
-    # whole-call memory budget the wrong check for the K-materialization
-    # property specifically).
     d = 64
     packed = _random_packed_cache(T=2000, d=d, device="cuda")
     q_tau = torch.randn(d, device="cuda")
@@ -128,8 +136,5 @@ def test_fused_kernel_end_to_end_decode_still_runs_with_large_kept_set():
 def test_backend_kernel_raises_clearly_off_cuda():
     from rdkv.kernel._require import require_kernel_backend as _guard
 
-    # Sanity: the guard itself (already tested in test_kernel_require.py)
-    # is what packed_decode(..., backend="kernel") must call before
-    # dispatching -- this just confirms wiring, not the guard's own logic.
     with pytest.raises(RuntimeError):
         _guard("cpu")
