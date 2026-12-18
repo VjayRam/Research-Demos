@@ -14,20 +14,15 @@ allocation (Algorithm 2), per-unit weight computation (Propositions
 3.1/3.2), and the three-stage allocation pipeline (Algorithm 1 Stages 1-3).
 Pure PyTorch, no custom GPU kernel.
 
-**Phase 2:** TriZone packing (Algorithm 1 Stage 4) and packed decode
-(Eq. 7), with a native PyTorch reference implementation and a GPU-only
-fused Triton kernel (`backend="kernel"`) that never materializes a
+**Phase 2:** TriZone packing (Algorithm 1 Stage 4) with per-column
+sub-byte `{2, 4, 8}`-bit LSB-first packing (`rdkv.bitpack`) for both
+Zone A(K) and Zone A(V) (plus unquantized `zone_k16` for `b_k == 16`),
+and packed decode (Eq. 7) with a native PyTorch reference implementation
+and a GPU-only fused Triton kernel (`backend="kernel"`) that unpacks
+sub-byte K values inline in registers and never materializes a
 dequantized FP16 K tile for the packed zone. Requires the `kernel` extra
 and CUDA; falls back to a clear `RuntimeError` (not a silent CPU fallback)
 otherwise.
-
-**Disclosed gap (Zone A(V)):** Zone A's K rows are really quantized
-(per-channel affine, packed as integers). Zone A's V rows are only
-*grouped* by their target bit-width (2/4/8) -- they are still stored at
-full float32 precision, not actually quantized or byte-packed. The
-compression this implies for V is not yet realized; real V
-quantization/byte-packing is follow-up work. See `rdkv/trizone.py`'s
-`PackedCache.zone_a_v` field comment for the same disclosure in code.
 
 **Disclosed approximation (both phases):** `ε_u(b)` is the analytic
 Bennett curve `σ_u · 2^(−b)`, standing in for the paper's
@@ -56,45 +51,48 @@ python examples/run_perf_benchmark.py            # native vs. kernel decode late
 this model's embedding is only 2-dim split across 2 heads, so `mean_b_k`
 doesn't move; try a larger model to see the K-channel axis vary too):
 
-| b_tok | kept | kept % | mean b_v | mean b_k | compress (illustrative) |
+| b_tok | kept | kept % | mean b_v | mean b_k | compress (measured) |
 |---|---|---|---|---|---|
-| 0.25 | 2/81 | 2.5% | 0.05 | 2.00 | 324.00x |
-| 0.5 | 4/81 | 4.9% | 0.10 | 2.00 | 162.00x |
-| 1.0 | 8/81 | 9.9% | 0.20 | 2.00 | 81.00x |
-| 2.0 | 16/81 | 19.8% | 0.40 | 2.00 | 40.50x |
-| 4.0 | 30/81 | 37.0% | 0.79 | 2.00 | 20.90x |
-| 8.0 | 51/81 | 63.0% | 1.58 | 2.00 | 11.27x |
-| 16.0 | 72/81 | 88.9% | 3.14 | 2.00 | 6.51x |
+| 0.25 | 2/81 | 2.5% | 0.05 | 2.00 | 18.00x |
+| 0.5 | 4/81 | 4.9% | 0.10 | 2.00 | 18.00x |
+| 1.0 | 8/81 | 9.9% | 0.20 | 2.00 | 16.20x |
+| 2.0 | 16/81 | 19.8% | 0.40 | 2.00 | 13.50x |
+| 4.0 | 30/81 | 37.0% | 0.79 | 2.00 | 8.10x |
+| 8.0 | 51/81 | 63.0% | 1.58 | 2.00 | 6.00x |
+| 16.0 | 72/81 | 88.9% | 3.14 | 2.00 | 3.95x |
 
-"compress" is illustrative, not measured -- it assumes Zone A(V)/Zone A(K)
-are bit-packed at their target widths, which isn't implemented yet (see
-the disclosed gap above).
+"compress (measured)" compares `packed_cache_bytes(packed)` (actual
+`uint8` sub-byte packed buffers plus per-segment affine `scale` /
+`zero_point` metadata and FP16-equivalent Zone B / `zone_k16` bytes)
+against the full-cache FP16 baseline (`2 * T * d * 2` bytes). At `d=1`,
+per-segment scale/zero-point metadata and byte-boundary padding are
+clearly visible in the measured ratio.
 
 **Decode latency, native vs. fused-kernel backend** (RTX 4070 Laptop GPU,
-`torch==2.11.0+cu130`, `triton==3.8.0`, synthetic packed cache, **on AC
+`torch==2.11.0+cu130`, `triton==3.8.0`, synthetic bit-packed cache, **on AC
 power** -- see the power-state note below for why that matters. 8
 independent runs per config, `--repeats 50` each; native (cuda)/kernel
 (cuda) columns are mean +/- stdev across those 8 runs):
 
 | d | n_kept | native (cuda) | kernel (cuda) | speedup |
 |---|---|---|---|---|
-| 64 | 50 | 0.95 +/- 0.16ms | 0.76 +/- 0.08ms | 1.25x |
-| 64 | 200 | 0.88 +/- 0.04ms | 0.71 +/- 0.04ms | 1.24x |
-| 64 | 1,000 | 0.91 +/- 0.05ms | 0.74 +/- 0.04ms | 1.24x |
-| 64 | 5,000 | 0.88 +/- 0.03ms | 0.74 +/- 0.02ms | 1.19x |
-| 64 | 20,000 | 0.88 +/- 0.02ms | 0.76 +/- 0.03ms | 1.16x |
-| 128 | 50 | 0.91 +/- 0.07ms | 0.71 +/- 0.03ms | 1.28x |
-| 128 | 200 | 0.95 +/- 0.14ms | 0.76 +/- 0.12ms | 1.24x |
-| 128 | 1,000 | 0.89 +/- 0.03ms | 0.71 +/- 0.03ms | 1.26x |
-| 128 | 5,000 | 0.84 +/- 0.03ms | 0.71 +/- 0.03ms | 1.18x |
-| 128 | 20,000 | 1.25 +/- 1.03ms | 0.80 +/- 0.03ms | 1.57x |
+| 64 | 50 | 2.07 +/- 0.09ms | 1.99 +/- 0.18ms | 1.04x |
+| 64 | 200 | 2.20 +/- 0.37ms | 1.78 +/- 0.11ms | 1.24x |
+| 64 | 1,000 | 2.00 +/- 0.17ms | 1.92 +/- 0.44ms | 1.04x |
+| 64 | 5,000 | 2.14 +/- 0.15ms | 1.81 +/- 0.15ms | 1.18x |
+| 64 | 20,000 | 2.07 +/- 0.13ms | 1.91 +/- 0.19ms | 1.09x |
+| 128 | 50 | 2.06 +/- 0.11ms | 2.08 +/- 0.45ms | 0.99x |
+| 128 | 200 | 2.04 +/- 0.34ms | 1.75 +/- 0.08ms | 1.17x |
+| 128 | 1,000 | 2.05 +/- 0.15ms | 2.03 +/- 0.33ms | 1.01x |
+| 128 | 5,000 | 2.02 +/- 0.26ms | 1.71 +/- 0.05ms | 1.18x |
+| 128 | 20,000 | 5.07 +/- 0.42ms | 1.89 +/- 0.25ms | 2.68x |
 
-The kernel backend wins in all 10 configurations, consistently, by
-1.16x-1.57x. Note `d=128, n_kept=20000`'s native stdev (1.03ms on a
-0.87-0.91ms typical value across other runs) -- one of its 8 runs hit a
-single high-latency outlier; the kernel backend's stdev stayed tight
-(0.03ms) across the same 8 runs at that config, i.e. on AC power the
-*native* backend was the noisier one, not the kernel.
+Compared to the pre-bit-packing numbers (~0.9ms native, ~0.75ms kernel),
+both backends show the expected modest latency increase from real
+sub-byte unpacking and per-bit-width K segment splitting. The fused
+kernel stays flat (~1.71-2.08ms) across `n_kept` and reaches **2.68x**
+speedup at `d=128, n_kept=20000`, where native's explicit `(n_kept, d)`
+unpack + dequantized K materialization dominates.
 
 **Power-state note (root-caused via `superpowers:systematic-debugging`).**
 An earlier version of this table, gathered while the laptop was running on

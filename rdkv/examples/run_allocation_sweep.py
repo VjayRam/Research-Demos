@@ -22,6 +22,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from results_logger import default_output_path, write_csv
 
 from rdkv import RDKVAllocator
+from rdkv.trizone import pack_trizone, packed_cache_bytes
 
 
 def _head_dim(model) -> int:
@@ -68,6 +69,7 @@ def sweep(
     # only the budget, not fresh randomness.
     q = torch.randn(T, d)
     k = torch.randn(T, d)
+    v = torch.randn(T, d)
 
     allocator = RDKVAllocator()
 
@@ -75,19 +77,16 @@ def sweep(
     print(f"{'b_tok':>8} {'kept':>10} {'kept_%':>7} {'mean_b_v':>9} {'mean_b_k':>9} {'compress_x':>11}")
 
     rows = []
-    fp16_bits = T * d * 16 * 2  # K+V, full-precision baseline for this head
+    fp16_bytes = T * d * 2 * 2  # K+V, FP16 baseline (2 bytes per element)
     for b_tok in b_tok_values:
         result = allocator.allocate(layer_attn, q, k, b_tok=b_tok)
+        packed = pack_trizone(k, v, result)
         n_kept = result.kept_tokens.shape[0]
         mean_b_v = result.b_v.float().mean().item()
         mean_b_k = result.b_k.float().mean().item()
 
-        # Same illustrative, pre-bitpacking accounting as packed_decode_demo.py
-        # -- see that script's caveat: Zone A(V) isn't actually byte-packed
-        # yet, so this is an upper bound on achievable compression, not a
-        # measurement of the current storage format.
-        allocated_bits = result.b_v.sum().item() * d + result.b_k.sum().item() * n_kept
-        compress_x = fp16_bits / max(allocated_bits, 1)
+        packed_bytes = packed_cache_bytes(packed)
+        compress_x = fp16_bytes / max(packed_bytes, 1)
 
         print(
             f"{b_tok:8.3f} {n_kept:6d}/{T:<4d}{100 * n_kept / T:6.1f}% "
@@ -104,17 +103,14 @@ def sweep(
                 "kept_pct": 100 * n_kept / T,
                 "mean_b_v": mean_b_v,
                 "mean_b_k": mean_b_k,
-                "compression_x_illustrative": compress_x,
+                "packed_bytes": packed_bytes,
+                "fp16_bytes": fp16_bytes,
+                "compression_x": compress_x,
             }
         )
 
     write_csv(rows, output)
     print(f"\nResults written to: {output}")
-    print(
-        "Note: compress_x is illustrative (assumes Zone A(V)/Zone A(K) are "
-        "bit-packed at their target widths, which isn't implemented yet -- "
-        "see rdkv/README.md's Disclosed gap)."
-    )
 
 
 def main() -> None:

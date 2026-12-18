@@ -17,7 +17,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from rdkv import RDKVAllocator
-from rdkv.trizone import pack_trizone
+from rdkv.trizone import pack_trizone, packed_cache_bytes
 from rdkv.decode import packed_decode
 
 
@@ -50,17 +50,12 @@ def main() -> None:
     packed = pack_trizone(k, v, allocation)
 
     n_kept = allocation.kept_tokens.shape[0]
-    fp16_bits = T * d * 16 * 2  # K+V, full precision baseline
-    packed_bits = sum(seg.numel() * bits for bits, seg in packed.zone_a_v.items())
-    packed_bits += packed.zone_a_k.numel() * (packed.zone_a_k.element_size() * 8)  # conservative, pre-bitpack size
-    packed_bits += packed.zone_b_v.numel() * 16
+    fp16_bytes = T * d * 2 * 2  # K+V, FP16 baseline (2 bytes per element)
+    packed_bytes = packed_cache_bytes(packed)
     print(f"model={args.model} T={T} d={d} kept={n_kept}/{T} ({100 * n_kept / T:.1f}%)")
-    print(f"approx compression vs FP16: {fp16_bits / max(packed_bits, 1):.2f}x (pre-bitpacking element counts)")
     print(
-        "  (illustrative -- assumes Zone A(V) sub-segments are bit-packed at their "
-        "target bit-width; they are not yet, see rdkv/README.md's Phase 2 disclosed "
-        "gap. Real storage today is Zone A(V) at full float32 precision, so this "
-        "number is aspirational, not a measurement of current on-disk/in-memory size.)"
+        f"measured compression vs FP16: {fp16_bytes / max(packed_bytes, 1):.2f}x "
+        f"({packed_bytes} B packed vs {fp16_bytes} B FP16)"
     )
 
     q_tau = torch.randn(d, device=device)
