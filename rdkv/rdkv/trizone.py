@@ -22,7 +22,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .bitpack import pack_bits
+from .bitpack import pack_bits, unpack_bits_2d
 from .pipeline import AllocationResult
 
 _ZONE_A_V_BITS = (2, 4, 8)
@@ -154,6 +154,18 @@ def pack_trizone(k: torch.Tensor, v: torch.Tensor, allocation: AllocationResult)
         k16_channel_idx=k16_channel_idx,
         k_channel_perm=k_channel_perm,
     )
+
+
+def unpack_segment(seg: PackedSegment, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Unpack and affine-dequantize a PackedSegment into a dense 2-D tensor."""
+    n_cols = seg.scale.shape[0]
+    device = seg.scale.device
+    if seg.bits == 0:
+        return torch.zeros((seg.n_rows, n_cols), dtype=dtype, device=device)
+    if seg.n_rows == 0 or n_cols == 0:
+        return torch.empty((seg.n_rows, n_cols), dtype=dtype, device=device)
+    unpacked = unpack_bits_2d(seg.packed, seg.bits, seg.n_rows).to(dtype)
+    return unpacked * seg.scale.to(dtype) + seg.zero_point.to(dtype)
 
 
 def packed_cache_bytes(packed: PackedCache) -> int:

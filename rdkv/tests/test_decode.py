@@ -70,49 +70,52 @@ def test_output_shape_is_head_dim():
 
 def test_multiple_zone_a_v_bitwidths_keep_k_v_aligned_per_token():
     # Regression test: kept tokens span more than one non-16-bit bit-width
-    # (8 and 4 and 2 here), whose zone_a_v segments interleave across
-    # original token order once concatenated. If the K rows fed into the
-    # Zone A(V) score computation aren't gathered in the SAME per-bit-width
-    # order as zone_a_v (see decode.py), a token's K row gets paired with a
-    # different token's V row and the output diverges from the unquantized
-    # full-precision reference.
-    #
-    # A prior reviewer found that a loose atol=0.5 here is not tight enough
-    # to catch this: reverting the K-row gather to plain
-    # k_zone_a[non16_selector] (the original misalignment bug) still passes
-    # at atol=0.5 (max deviation ~0.46), hidden inside ordinary
-    # per-channel quantization noise. To make this test actually diagnostic
-    # of alignment (not quantization), we force EXACT K dequantization
-    # (k_scale=1, k_zero_point=0, zone_a_k set to the true permuted K
-    # values instead of quantize-then-round integers) so zone_a_k's
-    # dequantized rows equal the true K rows with zero quantization error.
-    # Zone A(V)'s rows are already stored unquantized (see trizone.py's
-    # zone_a_v field comment), so with K forced exact too, ANY deviation
-    # from the full-precision reference beyond float rounding can only be
-    # explained by row misalignment.
-    torch.manual_seed(1)
-    T, d = 6, 4
-    k = torch.randn(T, d)
-    v = torch.randn(T, d)
-    b_v = torch.tensor([16, 0, 8, 4, 16, 2])
+    # (8, 4, and 2 here), whose zone_a_v segments interleave across
+    # original token order once concatenated. Using exact quantization-grid
+    # values in {0, 1, 2, 3} with column min=0, max=3 makes affine
+    # quantization lossless across {2, 4, 8, 16}-bit segments without mutating
+    # PackedCache internals, so any deviation beyond float rounding can only
+    # come from K/V row misalignment.
+    T, d = 8, 4
+    k = torch.tensor(
+        [
+            [0.0, 3.0, 1.0, 2.0],
+            [3.0, 0.0, 2.0, 1.0],
+            [1.0, 2.0, 0.0, 3.0],
+            [2.0, 1.0, 3.0, 0.0],
+            [3.0, 3.0, 0.0, 0.0],
+            [0.0, 0.0, 3.0, 3.0],
+            [2.0, 0.0, 1.0, 3.0],
+            [1.0, 3.0, 2.0, 0.0],
+        ]
+    )
+    v = torch.tensor(
+        [
+            [3.0, 0.0, 1.0, 2.0],
+            [0.0, 3.0, 2.0, 1.0],
+            [2.0, 1.0, 3.0, 0.0],
+            [1.0, 2.0, 0.0, 3.0],
+            [0.0, 0.0, 3.0, 3.0],
+            [3.0, 3.0, 0.0, 0.0],
+            [1.0, 3.0, 0.0, 2.0],
+            [2.0, 0.0, 3.0, 1.0],
+        ]
+    )
+    b_v = torch.tensor([16, 0, 8, 4, 16, 2, 8, 4])
     b_k = torch.tensor([8, 4, 16, 2])
     kept = torch.nonzero(b_v > 0, as_tuple=True)[0]
     allocation = AllocationResult(
-        b_v=b_v, b_k=b_k, kept_tokens=kept,
-        w_t=torch.ones_like(b_v, dtype=torch.float32), w_c=torch.ones_like(b_k, dtype=torch.float32),
+        b_v=b_v,
+        b_k=b_k,
+        kept_tokens=kept,
+        w_t=torch.ones_like(b_v, dtype=torch.float32),
+        w_c=torch.ones_like(b_k, dtype=torch.float32),
     )
     packed = pack_trizone(k, v, allocation)
 
-    # Force exact (noise-free) K dequantization: dequant = zone_a_k*1 + 0,
-    # so zone_a_k must hold the true K values in the same permuted-channel
-    # order pack_trizone uses.
-    packed.k_scale = torch.ones_like(packed.k_scale)
-    packed.k_zero_point = torch.zeros_like(packed.k_zero_point)
-    packed.zone_a_k = k[packed.kept_token_idx][:, packed.k_channel_perm]
-
-    q_tau = torch.randn(d)
-    k_new = torch.randn(2, d)
-    v_new = torch.randn(2, d)
+    q_tau = torch.tensor([1.0, -0.5, 0.75, -1.25])
+    k_new = torch.tensor([[1.5, -0.5, 2.0, 0.5]])
+    v_new = torch.tensor([[0.5, 1.5, -1.0, 2.0]])
     sqrt_d = math.sqrt(d)
 
     output = packed_decode(packed, q_tau, k_new, v_new, sqrt_d)
@@ -122,8 +125,53 @@ def test_multiple_zone_a_v_bitwidths_keep_k_v_aligned_per_token():
     reference = _full_precision_reference_output(k_all, v_all, q_tau, sqrt_d)
 
     assert output.shape == (d,)
-    # Tight tolerance: with K forced exact and V already unquantized, only
-    # misalignment (not quantization) could explain a deviation.
+    assert torch.allclose(output, reference, atol=1e-4)
+
+
+def test_packed_decode_handles_zero_and_16bit_k_channels():
+    # Lossless grid for {2, 4, 8, 16}-bit K and V; 0-bit K channel should act as 0.
+    T, d = 4, 5
+    k = torch.tensor(
+        [
+            [5.0, 0.0, 3.0, 1.0, 2.0],
+            [-3.0, 3.0, 0.0, 2.0, 1.0],
+            [2.0, 1.0, 2.0, 0.0, 3.0],
+            [1.0, 2.0, 1.0, 3.0, 0.0],
+        ]
+    )
+    v = torch.tensor(
+        [
+            [0.0, 3.0, 1.0, 2.0, 1.0],
+            [3.0, 0.0, 2.0, 1.0, 2.0],
+            [1.0, 2.0, 0.0, 3.0, 0.0],
+            [2.0, 1.0, 3.0, 0.0, 3.0],
+        ]
+    )
+    b_v = torch.tensor([8, 4, 2, 16])
+    b_k = torch.tensor([0, 2, 4, 8, 16])
+    kept = torch.nonzero(b_v > 0, as_tuple=True)[0]
+    allocation = AllocationResult(
+        b_v=b_v,
+        b_k=b_k,
+        kept_tokens=kept,
+        w_t=torch.ones_like(b_v, dtype=torch.float32),
+        w_c=torch.ones_like(b_k, dtype=torch.float32),
+    )
+    packed = pack_trizone(k, v, allocation)
+
+    q_tau = torch.tensor([0.5, -1.0, 0.25, 1.5, -0.75])
+    k_new = torch.tensor([[1.0, 0.5, -0.5, 2.0, -1.0]])
+    v_new = torch.tensor([[2.0, -1.0, 0.5, 1.0, 0.0]])
+    sqrt_d = math.sqrt(d)
+
+    output = packed_decode(packed, q_tau, k_new, v_new, sqrt_d)
+
+    k_expected = k[kept].clone()
+    k_expected[:, 0] = 0.0  # 0-bit K channel evicted
+    k_all = torch.cat([k_expected, k_new], dim=0)
+    v_all = torch.cat([v[kept], v_new], dim=0)
+    reference = _full_precision_reference_output(k_all, v_all, q_tau, sqrt_d)
+
     assert torch.allclose(output, reference, atol=1e-4)
 
 

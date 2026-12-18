@@ -4,17 +4,17 @@
           + sum_{t in T_V16}           a_{tau,t} * v_t       (Zone B, FP16 retained)
           + sum_{t in T_new}           a_{tau,t} * v_t       (Zone C, FP16 new)
 
-This module is the NATIVE reference implementation: it dequantizes Zone A's
-K rows into a real tensor before computing attention scores. This is
-intentional here (correctness reference for Task 12's kernel to be checked
-against) but is exactly what the fused kernel (rdkv.kernel.fused_decode)
+This module is the NATIVE reference implementation: it unpacks and
+dequantizes Zone A's K rows into a real tensor before computing attention
+scores. This is intentional here (correctness reference for the fused
+kernel to be checked against) but is exactly what rdkv.kernel.fused_decode
 must NOT do -- the whole point of Sec 8's algebraic rewrite is to never
 materialize a dequantized FP16 K tile in the fast path.
 """
 
 import torch
 
-from .trizone import PackedCache
+from .trizone import PackedCache, unpack_segment
 
 
 def packed_decode(
@@ -29,9 +29,9 @@ def packed_decode(
     Zone C, the new tokens generated since the last packing (n_new >= 1,
     the current step's own token at minimum). Returns o_tau: (d,).
 
-    backend: "native" (default, this module's own dequantize-then-matmul
-    reference) or "kernel" (GPU-only, fuses Zone A's K dequantization into
-    the score computation -- see rdkv.kernel.fused_decode).
+    backend: "native" (default, this module's own unpack-dequantize-then-matmul
+    reference) or "kernel" (GPU-only, fuses Zone A's K unpack + dequantization
+    into the score computation -- see rdkv.kernel.fused_decode).
     """
     if backend not in ("native", "kernel"):
         raise ValueError(f"backend must be 'native' or 'kernel', got {backend!r}")
@@ -45,44 +45,50 @@ def packed_decode(
         return fused_packed_decode(packed, q_tau, k_new, v_new, sqrt_d)
 
     d = q_tau.shape[0]
-    n_kept = packed.zone_a_k.shape[0]
+    device = q_tau.device
+    dtype = q_tau.dtype
+    n_kept = packed.kept_token_idx.shape[0]
 
     # Reconstruct Zone A's K rows (native reference -- see module docstring
     # for why this is NOT how the fused kernel does it).
     if n_kept > 0:
-        k_zone_a_dequant = packed.zone_a_k.float() * packed.k_scale + packed.k_zero_point
+        k_parts = []
+        for bits in (0, 2, 4, 8):
+            seg = packed.zone_a_k[bits]
+            if seg.scale.shape[0] == 0:
+                continue
+            k_parts.append(unpack_segment(seg, dtype=dtype).to(device))
+        if packed.zone_k16.shape[1] > 0:
+            k_parts.append(packed.zone_k16.to(device=device, dtype=dtype))
+        k_zone_a_permuted = torch.cat(k_parts, dim=1)
         # Undo the channel permutation applied at packing time so scores
         # align with q_tau's original channel order.
         inv_perm = torch.argsort(packed.k_channel_perm)
-        k_zone_a = k_zone_a_dequant[:, inv_perm]
+        k_zone_a = k_zone_a_permuted[:, inv_perm]
     else:
-        k_zone_a = torch.empty(0, d, device=q_tau.device)
+        k_zone_a = torch.empty(0, d, device=device, dtype=dtype)
 
-    # Zone A's V rows: concatenate the {2,4,8}-bit sub-segments in the
-    # dict's iteration order. NOTE: this concatenation order does NOT match
-    # ascending-original-token-index order overall (tokens interleave across
-    # bit-widths), so the K rows fed into the Zone A(V) score computation
-    # must be gathered in this SAME per-bit-width order -- not in
-    # zone_a_k's ascending-kept-token-index order -- or K/V rows for
-    # different tokens get paired together.
+    # Zone A's V rows: unpack each {2,4,8}-bit sub-segment and concatenate in
+    # the dict's iteration order. Gather matching K rows in the SAME order via
+    # searchsorted so K and V stay aligned per original token.
     zone_a_v_parts = []
     k_for_zone_a_v_parts = []
     for bits, seg in packed.zone_a_v.items():
-        if seg.shape[0] == 0:
+        if seg.n_rows == 0:
             continue
-        zone_a_v_parts.append(seg)
-        # kept_token_idx and zone_a_v_token_idx[bits] are both ascending, so
-        # searchsorted recovers each token's row index into zone_a_k/k_zone_a.
+        zone_a_v_parts.append(unpack_segment(seg, dtype=dtype).to(device))
         rows = torch.searchsorted(packed.kept_token_idx, packed.zone_a_v_token_idx[bits])
         k_for_zone_a_v_parts.append(k_zone_a[rows])
-    v_zone_a = torch.cat(zone_a_v_parts, dim=0) if zone_a_v_parts else torch.empty(0, d, device=q_tau.device)
-    k_for_zone_a_v = (
-        torch.cat(k_for_zone_a_v_parts, dim=0) if k_for_zone_a_v_parts else torch.empty(0, d, device=q_tau.device)
+    v_zone_a = (
+        torch.cat(zone_a_v_parts, dim=0)
+        if zone_a_v_parts
+        else torch.empty(0, d, device=device, dtype=dtype)
     )
-    # Zone B's K rows are still selected via the boolean mask over zone_a_k's
-    # ascending-kept-token order -- zone_b_v is already in that same
-    # ascending order (built as v[zone_b_token_idx] with zone_b_token_idx a
-    # subsequence of kept), so this side of the split needs no realignment.
+    k_for_zone_a_v = (
+        torch.cat(k_for_zone_a_v_parts, dim=0)
+        if k_for_zone_a_v_parts
+        else torch.empty(0, d, device=device, dtype=dtype)
+    )
     non16_selector = _non16bit_row_selector(packed)
 
     scores_parts = []
@@ -111,7 +117,7 @@ def packed_decode(
 
 
 def _non16bit_row_selector(packed: PackedCache) -> torch.Tensor:
-    """Boolean mask over zone_a_k's rows selecting the non-16-bit-V kept
+    """Boolean mask over kept_token_idx selecting the non-16-bit-V kept
     tokens (Zone A's K rows cover every kept token; only the subset with
     b_v != 16 pairs with Zone A's V sub-segments)."""
     return ~packed.zone_b_mask
