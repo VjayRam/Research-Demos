@@ -56,10 +56,26 @@ def mckp_bisect(
 
     bit_options = torch.tensor(bit_widths, dtype=torch.float32, device=w.device)
     n_units = w.shape[0]
-    n_options = bit_options.shape[0]
 
+    # Precompute weighted distortion once (independent of lambda) and derive
+    # a scale-invariant upper bound on lambda_hi so large sigma_u or custom
+    # eps_fn tables always bracket the zero-bit solution.
+    distortion = eps_fn(sigma.unsqueeze(1), bit_options.unsqueeze(0))  # (n_units, n_options)
+    weighted_dist = w.unsqueeze(1) * distortion
+
+    sorted_bits = torch.sort(bit_options).values
+    min_step = torch.diff(sorted_bits).min().item() if sorted_bits.numel() > 1 else 1.0
+    max_drop = (
+        (weighted_dist.max(dim=1).values - weighted_dist.min(dim=1).values).max().item()
+        if n_units > 0
+        else 0.0
+    )
     lambda_lo = 0.0
-    lambda_hi = max(w.max().item(), 1.0)
+    lambda_hi = max(
+        w.max().item() if n_units > 0 else 1.0,
+        (max_drop / max(min_step, 1e-12)) * 1.05,
+        1.0,
+    )
 
     trace = []
     b_star = torch.zeros(n_units, dtype=torch.float32, device=w.device)
@@ -70,8 +86,7 @@ def mckp_bisect(
     for it in range(1, max_iter + 1):
         lambda_ = (lambda_lo + lambda_hi) / 2.0
         # cost[u, k] = w_u * eps(sigma_u, bit_options[k]) + lambda * bit_options[k]
-        distortion = eps_fn(sigma.unsqueeze(1), bit_options.unsqueeze(0))  # (n_units, n_options)
-        cost = w.unsqueeze(1) * distortion + lambda_ * bit_options.unsqueeze(0)
+        cost = weighted_dist + lambda_ * bit_options.unsqueeze(0)
         best_idx = torch.argmin(cost, dim=1)
         b_star = bit_options[best_idx]
 

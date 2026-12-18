@@ -72,3 +72,22 @@ def test_zero_iters_preserves_input_device():
     sigma = torch.ones_like(w)
     b_star, _ = mckp_bisect(w, sigma, target_avg_bits=0.0, max_iter=0)
     assert b_star.device == w.device
+
+
+def test_mckp_bisect_converges_with_large_sigma():
+    torch.manual_seed(7)
+    w = torch.rand(40) + 0.1
+    sigma = torch.full_like(w, 500.0)
+    target = 1.0
+    b_star, info = mckp_bisect(w, sigma, target_avg_bits=target)
+    mean_b = b_star.float().mean().item()
+    assert info["converged"]
+    assert abs(mean_b - target) / target < 0.15
+
+
+def test_mckp_bisect_zero_budget_with_large_sigma():
+    w = torch.tensor([1.0, 0.5, 0.25])
+    sigma = torch.full_like(w, 1000.0)
+    b_star, info = mckp_bisect(w, sigma, target_avg_bits=0.0)
+    assert torch.all(b_star == 0)
+    assert info["converged"]
