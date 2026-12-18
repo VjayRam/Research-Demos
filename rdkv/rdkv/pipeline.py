@@ -3,7 +3,7 @@ pipeline, run once per layer-head pair immediately after prefill.
 
 This module stops at producing the per-token V bit-widths and per-channel
 K bit-widths (Stages 1-3). Stage 4 (TriZone packing, Algorithm 1's final
-stage) now lives in rdkv.trizone (pack_trizone), consuming this module's
+stage) lives in rdkv.trizone (pack_trizone), consuming this module's
 AllocationResult; packed decode lives in rdkv.decode and, for the fused
 GPU kernel, rdkv.kernel.fused_decode.
 """
@@ -14,6 +14,9 @@ import torch
 
 from .mckp import mckp_bisect
 from .weights import channel_weight_k, token_weight_v
+
+DEFAULT_OBS_WINDOW = 32
+DEFAULT_POOL_KERNEL = 5
 
 
 @dataclass
@@ -29,12 +32,20 @@ class AllocationResult:
 
 class RDKVAllocator:
     """Orchestrates Stage 1 (weighting) -> Stage 2 (V allocation) ->
-    Stage 3 (K allocation on kept tokens only), per spec Sec 7.
+    Stage 3 (K allocation on kept tokens only), per spec Sec 7 / Algorithm 1.
 
-    Uses a fixed sigma_u = 1 for all units by default (uniform dynamic
-    range assumption) since Phase 1 has no real per-unit dynamic-range
-    estimation wired in yet; pass sigma_v / sigma_k to override.
+    Defaults to Algorithm 1 / Appendix B hyperparameters (obs_window=32,
+    pool_kernel=5). Uses sigma_u = 1 by default unless sigma_v / sigma_k are
+    supplied.
     """
+
+    def __init__(
+        self,
+        obs_window: int | None = DEFAULT_OBS_WINDOW,
+        pool_kernel: int | None = DEFAULT_POOL_KERNEL,
+    ) -> None:
+        self.obs_window = obs_window
+        self.pool_kernel = pool_kernel
 
     def allocate(
         self,
@@ -46,15 +57,17 @@ class RDKVAllocator:
         sigma_k: torch.Tensor | None = None,
         mckp_kwargs: dict | None = None,
     ) -> AllocationResult:
-        """attn: (n_queries, T) post-softmax attention weights. q, k: (T, d).
+        """attn: (n_queries, T) or GQA (g, n_queries, T) post-softmax attention
+        weights. q: (T_q, d) or (g, T_q, d). k: (T, d).
         b_tok: per-head budget in FP16-equivalent tokens (spec Sec 7).
         """
         mckp_kwargs = mckp_kwargs or {}
-        T = attn.shape[1]
-        d = q.shape[1]
+        T = attn.shape[-1]
+        d = k.shape[-1]
 
-        # Stage 1: weight computation
-        w_t = token_weight_v(attn)
+        # Stage 1: weight computation (with observation window, GQA reduction,
+        # and AvgPool1d smoothing per Algorithm 1 / Appendix B).
+        w_t = token_weight_v(attn, obs_window=self.obs_window, pool_kernel=self.pool_kernel)
         w_c = channel_weight_k(q, k)
         if sigma_v is None:
             sigma_v = torch.ones_like(w_t)

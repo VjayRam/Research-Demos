@@ -44,3 +44,53 @@ def test_bennett_sigma_formula():
     sigma = bennett_sigma(dynamic_range)
     expected = torch.tensor([2.0, 6.0 / (2 * math.sqrt(3))])
     assert torch.allclose(sigma, expected)
+
+
+def test_token_weight_v_obs_window_slices_last_queries():
+    attn = torch.tensor(
+        [
+            [0.9, 0.1, 0.0, 0.0],
+            [0.1, 0.2, 0.3, 0.4],
+            [0.0, 0.1, 0.4, 0.5],
+        ]
+    )
+    w_t = token_weight_v(attn, obs_window=2)
+    expected = torch.tensor([0.1, 0.3, 0.7, 0.9])
+    assert torch.allclose(w_t, expected)
+
+
+def test_token_weight_v_gqa_3d_sums_over_group_and_queries():
+    attn = torch.tensor(
+        [
+            [[0.5, 0.3, 0.2], [0.1, 0.2, 0.7]],
+            [[0.4, 0.4, 0.2], [0.2, 0.3, 0.5]],
+        ]
+    )  # (g=2, n_queries=2, T=3)
+    w_t = token_weight_v(attn, obs_window=1)
+    # Last query across both GQA heads: [0.1, 0.2, 0.7] + [0.2, 0.3, 0.5]
+    expected = torch.tensor([0.3, 0.5, 1.2])
+    assert torch.allclose(w_t, expected)
+
+
+def test_token_weight_v_avg_pool1d_preserves_length_and_smooths_spike():
+    attn = torch.tensor([[0.0, 0.0, 1.0, 0.0, 0.0, 0.0]])  # T=6
+    w_t = token_weight_v(attn, pool_kernel=3)
+    assert w_t.shape == (6,)
+    # Spike at index 2 spreads to neighbors [1, 2, 3] -> 1/3 each.
+    expected = torch.tensor([0.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0])
+    assert torch.allclose(w_t, expected)
+
+    # Edge case: T < pool_kernel preserves length T=3.
+    short_attn = torch.tensor([[0.0, 1.0, 0.0]])
+    w_short = token_weight_v(short_attn, pool_kernel=5)
+    assert w_short.shape == (3,)
+    assert torch.allclose(w_short, torch.tensor([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]))
+
+
+def test_channel_weight_k_supports_gqa_3d_and_windowed_q():
+    q = torch.randn(4, 3, 5)  # (g=4, T_q=3, d=5)
+    k = torch.randn(10, 5)  # (T=10, d=5)
+    w_c = channel_weight_k(q, k)
+    assert w_c.shape == (5,)
+    expected = (torch.norm(q.reshape(-1, 5), dim=0) * torch.norm(k, dim=0)) / math.sqrt(5)
+    assert torch.allclose(w_c, expected)

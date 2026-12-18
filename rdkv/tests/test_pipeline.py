@@ -121,3 +121,24 @@ def test_all_tokens_evicted_preserves_device():
     result = allocator.allocate(attn, q, k, b_tok=0.0)
     assert result.b_k.device == q.device
     assert result.b_v.device == q.device
+
+
+def test_allocator_defaults_match_algorithm_1_hyperparams():
+    allocator = RDKVAllocator()
+    assert allocator.obs_window == 32
+    assert allocator.pool_kernel == 5
+
+
+def test_allocator_supports_gqa_3d_attn_and_q():
+    torch.manual_seed(6)
+    g, T_q, T, d = 4, 40, 24, 8
+    attn = torch.softmax(torch.randn(g, T_q, T), dim=-1)
+    q = torch.randn(g, T_q, d)
+    k = torch.randn(T, d)
+
+    allocator = RDKVAllocator()
+    result = allocator.allocate(attn, q, k, b_tok=4.0)
+    assert result.b_v.shape == (T,)
+    assert result.b_k.shape == (d,)
+    assert result.w_t.shape == (T,)
+    assert result.w_c.shape == (d,)
