@@ -62,7 +62,7 @@ def mckp_bisect(
     lambda_hi = max(w.max().item(), 1.0)
 
     trace = []
-    b_star = torch.zeros(n_units, dtype=torch.float32)
+    b_star = torch.zeros(n_units, dtype=torch.float32, device=w.device)
     lambda_ = 0.0
     converged = False
     iters_used = 0

@@ -23,7 +23,7 @@ This is memory-layout bookkeeping: it runs in plain PyTorch on CPU or GPU
 and requires no Triton kernel.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 
@@ -38,7 +38,7 @@ class PackedCache:
     # target bit-width -- NOT actually quantized or byte-packed yet (a
     # disclosed gap: values are full-precision float32, only bucketed by
     # which bit-width they were assigned; see rdkv/README.md's Phase 2
-    # section and module docstring below for the follow-up-work note)
+    # section and module docstring above for the follow-up-work note)
     zone_a_k: torch.Tensor  # (n_kept, d) quantized K rows, channel-permuted
     zone_b_v: torch.Tensor  # (n_16bit, d) FP16 V rows
     zone_b_token_idx: torch.Tensor  # original token indices of Zone B rows

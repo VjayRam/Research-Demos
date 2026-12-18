@@ -76,7 +76,7 @@ class RDKVAllocator:
         # rather than dividing by zero.
         n_kept = kept_tokens.shape[0]
         if n_kept == 0:
-            b_k = torch.zeros(d, dtype=torch.long)
+            b_k = torch.zeros(d, dtype=torch.long, device=q.device)
         else:
             b_k_budget = b_head / 2.0
             k_avg = b_k_budget / (n_kept * d)

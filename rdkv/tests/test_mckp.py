@@ -64,3 +64,11 @@ def test_worked_example_token4_evicted_others_quantized():
     b_star, _ = mckp_bisect(w, sigma, target_avg_bits=1.0)
     assert b_star[3].item() == 0
     assert b_star[0].item() >= b_star[3].item()
+
+
+def test_zero_iters_preserves_input_device():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    w = torch.tensor([1.0, 0.5, 0.25], device=device)
+    sigma = torch.ones_like(w)
+    b_star, _ = mckp_bisect(w, sigma, target_avg_bits=0.0, max_iter=0)
+    assert b_star.device == w.device

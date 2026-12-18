@@ -56,7 +56,7 @@ def packed_decode(
         inv_perm = torch.argsort(packed.k_channel_perm)
         k_zone_a = k_zone_a_dequant[:, inv_perm]
     else:
-        k_zone_a = torch.empty(0, d)
+        k_zone_a = torch.empty(0, d, device=q_tau.device)
 
     # Zone A's V rows: concatenate the {2,4,8}-bit sub-segments in the
     # dict's iteration order. NOTE: this concatenation order does NOT match
@@ -75,12 +75,10 @@ def packed_decode(
         # searchsorted recovers each token's row index into zone_a_k/k_zone_a.
         rows = torch.searchsorted(packed.kept_token_idx, packed.zone_a_v_token_idx[bits])
         k_for_zone_a_v_parts.append(k_zone_a[rows])
-    v_zone_a = torch.cat(zone_a_v_parts, dim=0) if zone_a_v_parts else torch.empty(0, d)
+    v_zone_a = torch.cat(zone_a_v_parts, dim=0) if zone_a_v_parts else torch.empty(0, d, device=q_tau.device)
     k_for_zone_a_v = (
-        torch.cat(k_for_zone_a_v_parts, dim=0) if k_for_zone_a_v_parts else torch.empty(0, d)
+        torch.cat(k_for_zone_a_v_parts, dim=0) if k_for_zone_a_v_parts else torch.empty(0, d, device=q_tau.device)
     )
-    n_16bit = packed.zone_b_v.shape[0]
-    n_non16bit = n_kept - n_16bit
     # Zone B's K rows are still selected via the boolean mask over zone_a_k's
     # ascending-kept-token order -- zone_b_v is already in that same
     # ascending order (built as v[zone_b_token_idx] with zone_b_token_idx a

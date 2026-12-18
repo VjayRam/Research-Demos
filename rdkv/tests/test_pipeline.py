@@ -108,3 +108,16 @@ def test_all_tokens_evicted_zeros_out_k_allocation_gracefully():
 
     assert result.b_v.sum().item() >= 0  # no exception; near-zero budget mostly evicts
     assert result.b_k.shape == (d,)
+
+
+def test_all_tokens_evicted_preserves_device():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    T, d = 4, 4
+    attn = torch.softmax(torch.randn(1, T, device=device), dim=-1)
+    q = torch.randn(T, d, device=device)
+    k = torch.randn(T, d, device=device)
+
+    allocator = RDKVAllocator()
+    result = allocator.allocate(attn, q, k, b_tok=0.0)
+    assert result.b_k.device == q.device
+    assert result.b_v.device == q.device
